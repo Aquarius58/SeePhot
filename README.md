@@ -20,9 +20,17 @@ images. It can be opened from SeePhot or used independently in Siril.
 
 <a href="screenshots/prepare.png"><img src="screenshots/prepare.png" alt="SeePhot Prepare tab" width="100%"></a>
 
+<h3 align="center">Variables</h3>
+
+<a href="screenshots/variables.png"><img src="screenshots/variables.png" alt="SeePhot Variables tab" width="100%"></a>
+
 <h3 align="center">Photometry</h3>
 
 <a href="screenshots/photometry.png"><img src="screenshots/photometry.png" alt="SeePhot Photometry tab" width="100%"></a>
+
+<h3 align="center">Export</h3>
+
+<a href="screenshots/export.png"><img src="screenshots/export.png" alt="SeePhot Export tab" width="100%"></a>
 
 <h3 align="center">Tools</h3>
 
@@ -34,7 +42,7 @@ images. It can be opened from SeePhot or used independently in Siril.
 
 ## Current Release
 
-- SeePhot Main: `1.2.0`
+- SeePhot Main: `1.3.0`
 - SeePhot CFA: `1.0.0`
 
 ## Release Bundle
@@ -68,8 +76,9 @@ Siril script directory:
   quality, with diagnostic results.
 - AAVSO photometry reports and BAV extrema reports, including multiple
   extrema and optional period information.
-- Multi-target photometry batches and multi-folder CFA/stack batches,
-  including folder selection by name pattern.
+- Multi-target photometry batches and multi-folder CFA/stack batches.
+  **Add Folders** supports native multi-selection on macOS and Windows
+  and folder selection by name pattern on Linux.
 - Additional Single Measurement targets from SIMBAD, Gaia DR3, or entered
   coordinates, with clearly marked informational results when needed.
 - Separate Single Measurement results for each target, source FITS, and
@@ -102,8 +111,8 @@ Run SeePhot inside Siril's Python environment.
    and extract the archive.
 3. Create a separate folder on your drive for the SeePhot scripts,
    for example `SeePhot`.
-4. Copy all `.py` files and both `.png` images from the archive into
-   that folder.
+4. From the extracted archive’s top-level folder, copy all twelve `.py` files
+   and both Overview PNGs into that folder.
 5. In Siril's settings, add this folder as an additional Python script
    directory.
 6. The folder name you chose, for example **SeePhot**, then appears

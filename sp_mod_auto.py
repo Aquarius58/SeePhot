@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from fnmatch import fnmatchcase
 from pathlib import Path
 
@@ -32,6 +33,153 @@ PLUGIN_BUTTON_LABEL = "Configure..."
 AUTOMATIC_PLUGIN_VERSION = "0.4"
 
 
+def choose_batch_directories(parent: QDialog, start: Path) -> list[Path]:
+    title = "Add Original Seestar CFA Directories"
+    if not start.is_dir():
+        start = Path.home()
+    if sys.platform == "darwin":
+        return _choose_macos_directories(start, title)
+    if sys.platform == "win32":
+        return _choose_windows_directories(int(parent.winId()), start, title)
+    dialog = PatternDirectoryDialog(start, parent)
+    if dialog.exec() == QDialog.DialogCode.Accepted:
+        return dialog.selected_paths()
+    return []
+
+
+def _choose_macos_directories(start: Path, title: str) -> list[Path]:
+    from ctypes import CDLL, CFUNCTYPE, c_bool, c_char_p, c_long, c_ulong, c_void_p
+
+    # AppKit is already loaded by Qt's Cocoa platform plugin.
+    objc = CDLL("/usr/lib/libobjc.A.dylib")
+    objc.objc_getClass.argtypes = [c_char_p]
+    objc.objc_getClass.restype = c_void_p
+    objc.sel_registerName.argtypes = [c_char_p]
+    objc.sel_registerName.restype = c_void_p
+
+    def send(receiver, selector, result=c_void_p, argument_types=(), *arguments):
+        method = CFUNCTYPE(result, c_void_p, c_void_p, *argument_types)(
+            ("objc_msgSend", objc)
+        )
+        return method(receiver, objc.sel_registerName(selector), *arguments)
+
+    def ns_string(value: str):
+        return send(
+            objc.objc_getClass(b"NSString"), b"stringWithUTF8String:",
+            c_void_p, (c_char_p,), value.encode("utf-8"),
+        )
+
+    panel = send(objc.objc_getClass(b"NSOpenPanel"), b"openPanel")
+    if not panel:
+        raise RuntimeError("The macOS folder chooser is unavailable.")
+    start_url = send(
+        objc.objc_getClass(b"NSURL"), b"fileURLWithPath:",
+        c_void_p, (c_void_p,), ns_string(str(start)),
+    )
+    send(panel, b"setDirectoryURL:", None, (c_void_p,), start_url)
+    send(panel, b"setMessage:", None, (c_void_p,), ns_string(title))
+    send(panel, b"setCanChooseFiles:", None, (c_bool,), False)
+    send(panel, b"setCanChooseDirectories:", None, (c_bool,), True)
+    send(panel, b"setAllowsMultipleSelection:", None, (c_bool,), True)
+    if send(panel, b"runModal", c_long) != 1:  # NSModalResponseOK
+        return []
+    urls = send(panel, b"URLs")
+    paths = []
+    for index in range(send(urls, b"count", c_ulong)):
+        url = send(urls, b"objectAtIndex:", c_void_p, (c_ulong,), index)
+        path = send(url, b"path")
+        paths.append(Path(send(path, b"UTF8String", c_char_p).decode("utf-8")))
+    return paths
+
+
+def _choose_windows_directories(owner: int, start: Path, title: str) -> list[Path]:
+    from contextlib import ExitStack
+    from ctypes import (
+        POINTER, WINFUNCTYPE, WinDLL, byref, c_long, c_ubyte, c_uint, c_void_p, c_wchar_p,
+        cast, wstring_at,
+    )
+    from uuid import UUID
+
+    # COM interface identifiers and vtable slots from shobjidl_core.h.
+    def guid(value: str):
+        return (c_ubyte * 16).from_buffer_copy(UUID(value).bytes_le)
+
+    def check(result, operation):
+        if result < 0:
+            raise OSError(f"{operation} failed (0x{result & 0xFFFFFFFF:08X}).")
+
+    def method(interface, slot, result, *argument_types):
+        vtable = cast(interface, POINTER(POINTER(c_void_p))).contents
+        return WINFUNCTYPE(result, c_void_p, *argument_types)(vtable[slot])
+
+    def release(interface):
+        method(interface, 2, c_uint)(interface)  # IUnknown::Release
+
+    ole = WinDLL("ole32")
+    shell = WinDLL("shell32")
+    ole.CoInitializeEx.argtypes = [c_void_p, c_uint]
+    ole.CoInitializeEx.restype = c_long
+    ole.CoUninitialize.argtypes = []
+    ole.CoUninitialize.restype = None
+    ole.CoCreateInstance.argtypes = [c_void_p, c_void_p, c_uint, c_void_p, POINTER(c_void_p)]
+    ole.CoCreateInstance.restype = c_long
+    ole.CoTaskMemFree.argtypes = [c_void_p]
+    ole.CoTaskMemFree.restype = None
+    shell.SHCreateItemFromParsingName.argtypes = [c_wchar_p, c_void_p, c_void_p, POINTER(c_void_p)]
+    shell.SHCreateItemFromParsingName.restype = c_long
+
+    check(ole.CoInitializeEx(None, 2), "Initialize the Windows folder picker")
+    with ExitStack() as cleanup:
+        cleanup.callback(ole.CoUninitialize)
+        dialog = c_void_p()
+        check(ole.CoCreateInstance(
+            guid("DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7"), None, 1,
+            guid("D57C7288-D4AD-4768-BE02-9D969532D960"), byref(dialog),
+        ), "Create the Windows folder picker")
+        cleanup.callback(release, dialog)
+
+        options = c_uint()
+        check(method(dialog, 10, c_long, POINTER(c_uint))(dialog, byref(options)), "Get picker options")
+        # FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_ALLOWMULTISELECT
+        check(method(dialog, 9, c_long, c_uint)(dialog, options.value | 0x260), "Set picker options")
+        check(method(dialog, 17, c_long, c_wchar_p)(dialog, title), "Set picker title")
+        start_item = c_void_p()
+        if shell.SHCreateItemFromParsingName(
+            str(start), None, guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), byref(start_item),
+        ) >= 0:
+            cleanup.callback(release, start_item)
+            check(method(dialog, 12, c_long, c_void_p)(dialog, start_item), "Set picker folder")
+        result = method(dialog, 3, c_long, c_void_p)(dialog, owner)  # IModalWindow::Show
+        if result & 0xFFFFFFFF == 0x800704C7:  # ERROR_CANCELLED
+            return []
+        check(result, "Show the Windows folder picker")
+
+        items = c_void_p()
+        check(method(dialog, 27, c_long, POINTER(c_void_p))(dialog, byref(items)), "Get selected folders")
+        cleanup.callback(release, items)
+        count = c_uint()
+        check(method(items, 7, c_long, POINTER(c_uint))(items, byref(count)), "Count selected folders")
+        paths = []
+        for index in range(count.value):
+            item = c_void_p()
+            check(method(items, 8, c_long, c_uint, POINTER(c_void_p))(
+                items, index, byref(item),
+            ), "Get selected folder")
+            try:
+                name = c_void_p()
+                # IShellItem::GetDisplayName(SIGDN_FILESYSPATH)
+                check(method(item, 5, c_long, c_uint, POINTER(c_void_p))(
+                    item, 0x80058000, byref(name),
+                ), "Get selected folder path")
+                try:
+                    paths.append(Path(wstring_at(name)))
+                finally:
+                    ole.CoTaskMemFree(name)
+            finally:
+                release(item)
+        return paths
+
+
 def matching_source_directories(base: Path, pattern: str) -> list[Path]:
     """Match direct child directory names with identical casing rules on every OS."""
     if not pattern or "/" in pattern or "\\" in pattern:
@@ -48,7 +196,7 @@ class PatternDirectoryDialog(QDialog):
 
     def __init__(self, base: Path, parent=None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Add by Pattern")
+        self.setWindowTitle("Add Folders")
         self.resize(660, 460)
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel("Base folder"))
@@ -100,7 +248,10 @@ class PatternDirectoryDialog(QDialog):
         self.find_button.setDefault(True)
 
     def choose_base(self) -> None:
-        selected = QFileDialog.getExistingDirectory(self, "Choose Base Folder", self.base_edit.text())
+        selected = QFileDialog.getExistingDirectory(
+            self, "Choose Base Folder", self.base_edit.text(),
+            QFileDialog.Option.ShowDirsOnly | QFileDialog.Option.DontUseNativeDialog,
+        )
         if selected:
             self.base_edit.setText(selected)
 
@@ -185,16 +336,13 @@ class AutomaticDialog(QDialog):
         sources_layout.addWidget(self.source_list)
 
         source_buttons = QHBoxLayout()
-        self.add_source_button = QPushButton("Add Folder")
-        self.add_source_button.clicked.connect(self.choose_source_directory)
-        self.add_pattern_button = QPushButton("Add by Pattern")
-        self.add_pattern_button.clicked.connect(self.choose_sources_by_pattern)
+        self.add_source_button = QPushButton("Add Folders")
+        self.add_source_button.clicked.connect(self.choose_source_directories)
         self.remove_source_button = QPushButton("Remove Selected")
         self.remove_source_button.clicked.connect(self.remove_selected_sources)
         self.clear_sources_button = QPushButton("Clear")
         self.clear_sources_button.clicked.connect(self.clear_sources)
         source_buttons.addWidget(self.add_source_button)
-        source_buttons.addWidget(self.add_pattern_button)
         source_buttons.addWidget(self.remove_source_button)
         source_buttons.addWidget(self.clear_sources_button)
         source_buttons.addStretch(1)
@@ -306,20 +454,14 @@ class AutomaticDialog(QDialog):
         self.status_label.setText(message)
         self.log(message)
 
-    def choose_source_directory(self) -> None:
-        selected = QFileDialog.getExistingDirectory(
-            self,
-            "Add Original Seestar CFA Directory",
-            str(self.last_source_dialog_directory),
-        )
-        if selected:
-            self.add_source_path(Path(selected))
-
-    def choose_sources_by_pattern(self) -> None:
-        dialog = PatternDirectoryDialog(self.last_source_dialog_directory, self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
+    def choose_source_directories(self) -> None:
+        try:
+            selected = choose_batch_directories(self, self.last_source_dialog_directory)
+        except (ImportError, OSError, RuntimeError) as exc:
+            self.set_status(f"Could not open the folder chooser: {exc}")
             return
-        selected = dialog.selected_paths()
+        if not selected:
+            return
         added = sum(self.add_source_path(path) for path in selected)
         self.set_status(
             f"Added {added} source folder(s); {len(selected) - added} already listed or unavailable. "

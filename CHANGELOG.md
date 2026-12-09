@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.3.0 - 2026-12-09
+
+- Added Local ZP diagnostics to new and reopened Single Measurement results
+  when enough reference stars are available.
+- Aligned Single Measurement with Light Curve Gaia blend thresholds.
+  Individual Single Measurement rejections now show the estimated impact
+  from neighboring stars.
+- Switched to the dedicated Gaia DR3 service at ARI Heidelberg and added
+  VizieR failover for target-neighbor checks. Improved catalog query logging
+  and kept the interface responsive during field calibration queries.
+- Reused the running Siril instance for Detect Variables plate solving
+  by default on macOS.
+- Simplified CFA/stack batch folder selection with native multi-selection
+  on macOS and Windows and pattern-based selection on Linux.
+- Updated contextual Help and refreshed the README screenshots, including
+  new views of the Variables and Export tabs.
+
 ## 1.2.0 - 2026-11-17
 
 - Added pattern-based selection of direct subfolders for CFA/stack batches,

@@ -50,7 +50,7 @@ warnings.filterwarnings(
 import sirilpy as s  # noqa: E402
 
 
-SCRIPT_VERSION = "1.2.0"
+SCRIPT_VERSION = "1.3.0"
 SIRILPY_REQUIRES = ">=1.0.13"
 APP_DISPLAY_NAME = "SeePhot"
 GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/Aquarius58/SeePhot/releases/latest"
@@ -221,6 +221,7 @@ SINGLE_FIELD_ZP_EDGE_MARGIN_PX = 180.0
 SINGLE_FIELD_ZP_MIN_CATALOG_ERR_MAG = 0.001
 SINGLE_FIELD_ZP_MAX_CATALOG_ERR_MAG = 0.12
 SINGLE_FIELD_ZP_MAX_REFERENCES = 300
+SINGLE_FIELD_ZP_LOCAL_RADII_PX = (300, 500)
 SINGLE_FIELD_ZP_MIN_SNR = 15.0
 SINGLE_FIELD_ZP_INFORMATIONAL_MIN_SNR = 10.0
 SINGLE_FIELD_ZP_MAX_INST_MAG_ERROR = 0.12
@@ -229,7 +230,8 @@ SINGLE_FIELD_ZP_MAX_G_MINUS_R = 1.35
 SINGLE_FIELD_ZP_NEIGHBOR_RADIUS_FACTOR = 1.25
 SINGLE_FIELD_ZP_NEIGHBOR_MAX_MAG_DELTA = 3.0
 TARGET_BLEND_SAME_SOURCE_MAX_SEPARATION_ARCSEC = 2.0
-TARGET_BLEND_ERROR_LIMIT_MAG = 0.05
+TARGET_BLEND_WARNING_LIMIT_MAG = 0.05
+TARGET_BLEND_ERROR_LIMIT_MAG = 0.10
 SERIES_TARGET_BLEND_WARNING_LIMIT_MAG = 0.05
 SERIES_TARGET_BLEND_ERROR_LIMIT_MAG = 0.10
 TARGET_BLEND_HISTORICAL_MAGNITUDE_MISMATCH_MAG = 3.0
@@ -280,7 +282,7 @@ APASS_DR10_SOURCE_NAME = "APASS_DR10"
 UCAC4_TAP_URL = "https://tapvizier.cds.unistra.fr/TAPVizieR/tap/sync"
 UCAC4_SOURCE_NAME = "UCAC4"
 GAIA_DR3_SOURCE_NAME = "Gaia_DR3"
-GAIA_ARI_TAP_URL = "https://gaia.ari.uni-heidelberg.de/tap"
+GAIA_ARI_TAP_URL = "https://gaia.ari.uni-heidelberg.de/dr3_tap"
 GAIA_ARI_SOURCE_TABLE = "gaiadr3.gaia_source_lite"
 GAIA_FIELD_MAXREC = 5_000_000
 GAIA_LINEARITY_SAMPLE_SIZE = 750
@@ -300,8 +302,20 @@ APASS_DR10_MAX_QUERY_ROWS = 5000
 APASS_DR10_QUERY_TIMEOUT_SECONDS = 90
 APASS_DR10_QUERY_RETRIES = 3
 UCAC4_QUERY_TIMEOUT_SECONDS = 60
-TARGET_BLEND_ARI_QUERY_RETRIES = 2
-TARGET_BLEND_ARI_QUERY_RETRY_DELAY_SECONDS = 2.0
+TARGET_BLEND_GAIA_TIMEOUT_SECONDS = 8
+TARGET_BLEND_VIZIER_SERVER = "vizier.idia.ac.za"
+TARGET_BLEND_VIZIER_CATALOG = "I/355/gaiadr3"
+TARGET_BLEND_VIZIER_COLUMNS = {
+    "source_id": "Source",
+    "ra": "RA_ICRS",
+    "dec": "DE_ICRS",
+    "phot_g_mean_mag": "Gmag",
+    "phot_bp_mean_mag": "BPmag",
+    "phot_rp_mean_mag": "RPmag",
+    "duplicated_source": "Dup",
+    "ipd_frac_multi_peak": "IPDfmp",
+    "ipd_frac_odd_win": "IPDfow",
+}
 COMPARISON_CATALOG_COLUMNS = (
     "id",
     "APASS_DR10_ID",
@@ -474,6 +488,7 @@ ensure_importable_module("pyvo")
 import astropy.units as u  # noqa: E402
 import numpy as np  # noqa: E402
 import pyvo  # noqa: E402
+import requests  # noqa: E402
 from astropy.coordinates import Angle, EarthLocation, SkyCoord  # noqa: E402
 from astropy.io import fits  # noqa: E402
 from astropy.io.fits.verify import VerifyWarning  # noqa: E402
@@ -1818,11 +1833,6 @@ def external_siril_binary_path() -> Path | None:
     override = os.getenv("SEEPHOT_SIRIL_BINARY", "").strip()
     if override:
         candidate = Path(override).expanduser()
-        if candidate.is_file():
-            return candidate
-
-    if sys.platform == "darwin":
-        candidate = Path("/Applications/Siril.app/Contents/MacOS/siril")
         if candidate.is_file():
             return candidate
 
@@ -7006,8 +7016,10 @@ def parse_ucac4_tsv(payload: str) -> list[CatalogObject]:
     return rows
 
 
-def gaia_target_blend_objects_from_ari_table(table: object) -> list[CatalogObject]:
-    """Convert ARI Gaia DR3 neighbors, preserving missing optional evidence."""
+def gaia_target_blend_objects_from_table(
+    table: object, source_columns: dict[str, str] | None = None,
+) -> list[CatalogObject]:
+    """Convert Gaia DR3 neighbors, preserving missing optional evidence."""
 
     columns = {
         "source_id": "gaia_source_id",
@@ -7020,14 +7032,15 @@ def gaia_target_blend_objects_from_ari_table(table: object) -> list[CatalogObjec
         "ipd_frac_multi_peak": "gaia_ipd_frac_multi_peak",
         "ipd_frac_odd_win": "gaia_ipd_frac_odd_win",
     }
-    missing = [name for name in columns if name not in table.colnames]
+    source_columns = source_columns or {name: name for name in columns}
+    missing = [name for name in source_columns.values() if name not in table.colnames]
     if missing:
-        raise RuntimeError(f"ARI Gaia TAP response is missing column(s): {', '.join(missing)}")
+        raise RuntimeError(f"Gaia DR3 response is missing column(s): {', '.join(missing)}")
     objects: list[CatalogObject] = []
     for row in table:
         values = {}
         for name, destination in columns.items():
-            value = _gaia_ari_row_value(row, name)
+            value = _gaia_ari_row_value(row, source_columns[name])
             values[destination] = "" if value is None else str(value)
         source_id = values["gaia_source_id"]
         if not source_id:
@@ -7084,25 +7097,30 @@ WHERE 1=CONTAINS(
     )
     last_exc: Exception | None = None
     for attempt in range(1, APASS_DR10_QUERY_RETRIES + 1):
+        label = f"APASS DR10 TAP request {attempt}/{APASS_DR10_QUERY_RETRIES}"
         if progress is not None:
-            progress(
-                "APASS DR10 TAP request "
-                f"{attempt}/{APASS_DR10_QUERY_RETRIES} "
-                f"(timeout {APASS_DR10_QUERY_TIMEOUT_SECONDS}s)."
-            )
+            progress(f"{label} (network timeout={APASS_DR10_QUERY_TIMEOUT_SECONDS}s).")
+        started = time.monotonic()
         try:
             with urllib.request.urlopen(
                 request,
                 timeout=APASS_DR10_QUERY_TIMEOUT_SECONDS,
             ) as response:
                 text = response.read().decode("utf-8", "replace")
-            return parse_apass_dr10_tsv(text)
+            objects = parse_apass_dr10_tsv(text)
         except Exception as exc:
             last_exc = exc
             if progress is not None:
-                progress(f"WARNING: APASS DR10 TAP request {attempt} failed: {exc}")
+                progress(f"WARNING: {label} failed after {time.monotonic() - started:.1f}s: {exc}")
             if attempt < APASS_DR10_QUERY_RETRIES:
                 time.sleep(2.0 * attempt)
+        else:
+            if progress is not None:
+                progress(
+                    f"{label} completed in {time.monotonic() - started:.1f}s "
+                    f"with {len(objects)} source(s)."
+                )
+            return objects
     raise RuntimeError(
         "APASS DR10 TAP query failed after "
         f"{APASS_DR10_QUERY_RETRIES} attempt(s): {last_exc}"
@@ -7153,14 +7171,28 @@ ORDER BY Vmag
     if progress is not None:
         progress(
             "UCAC4 VizieR TAP request "
-            f"(timeout {UCAC4_QUERY_TIMEOUT_SECONDS}s)."
+            f"(network timeout={UCAC4_QUERY_TIMEOUT_SECONDS}s)."
         )
-    with urllib.request.urlopen(
-        request,
-        timeout=UCAC4_QUERY_TIMEOUT_SECONDS,
-    ) as response:
-        text = response.read().decode("utf-8", "replace")
-    objects = parse_ucac4_tsv(text)
+    started = time.monotonic()
+    try:
+        with urllib.request.urlopen(
+            request,
+            timeout=UCAC4_QUERY_TIMEOUT_SECONDS,
+        ) as response:
+            text = response.read().decode("utf-8", "replace")
+        objects = parse_ucac4_tsv(text)
+    except Exception as exc:
+        if progress is not None:
+            progress(
+                f"WARNING: UCAC4 VizieR TAP request failed after "
+                f"{time.monotonic() - started:.1f}s: {exc}"
+            )
+        raise
+    if progress is not None:
+        progress(
+            f"UCAC4 VizieR TAP request completed in {time.monotonic() - started:.1f}s "
+            f"with {len(objects)} source(s)."
+        )
     if target_mag is not None:
         objects.sort(
             key=lambda candidate: abs(
@@ -7189,7 +7221,7 @@ def query_comparison_catalog_region(
     except Exception as exc:
         if progress is not None:
             progress(f"WARNING: APASS DR10 query failed; falling back to UCAC4: {exc}")
-        objects = []
+        return query_ucac4_region(frame, target_mag, dvmag, progress)
     if len(objects) >= COMPARISON_CATALOG_FALLBACK_MIN_CANDIDATES:
         return objects
     if progress is not None:
@@ -7214,21 +7246,18 @@ def should_try_post_vetting_ucac4(
     return sources == {APASS_DR10_SOURCE_NAME}
 
 
-def query_gaia_dr3_target_neighbors(
-    ra_deg: float,
-    dec_deg: float,
-    radius_arcsec: float,
-    target_mag: float | None,
-    progress: Callable[[str], None] | None = None,
-) -> list[CatalogObject]:
-    """Query Gaia DR3 in a small target-centered radius for blend detection."""
+class GaiaTargetBlendTapSession(requests.Session):
+    """Apply a network timeout to synchronous PyVO requests."""
 
-    radius_deg = max(radius_arcsec, 1.0) / 3600.0
-    # The quantitative model needs the full useful Gaia range so individually
-    # faint neighbors can be summed. target_mag remains in the public query
-    # signature for callers, but no longer truncates the neighbor population.
-    min_mag = 0.0
-    max_mag = 21.0
+    def request(self, method, url, **kwargs):
+        kwargs.setdefault("timeout", TARGET_BLEND_GAIA_TIMEOUT_SECONDS)
+        return super().request(method, url, **kwargs)
+
+
+def query_gaia_target_blend_ari(
+    ra_deg: float, dec_deg: float, radius_arcsec: float,
+) -> list[CatalogObject]:
+    radius_deg = radius_arcsec / 3600.0
     query = f"""
 SELECT TOP {TARGET_BLEND_GAIA_QUERY_MAX_ROWS}
        source_id, ra, dec, phot_g_mean_mag, phot_bp_mean_mag, phot_rp_mean_mag,
@@ -7243,34 +7272,78 @@ WHERE 1=CONTAINS(
   CIRCLE('ICRS', {ra_deg:.8f}, {dec_deg:.8f}, {radius_deg:.8f})
 )
   AND phot_g_mean_mag IS NOT NULL
-  AND phot_g_mean_mag BETWEEN {min_mag:.2f} AND {max_mag:.2f}
+  AND phot_g_mean_mag BETWEEN 0.00 AND 21.00
 ORDER BY target_distance_deg
 """
-    last_exc: Exception | None = None
-    for attempt in range(1, TARGET_BLEND_ARI_QUERY_RETRIES + 1):
+    with GaiaTargetBlendTapSession() as session:
+        service = pyvo.dal.TAPService(GAIA_ARI_TAP_URL, session=session)
+        result = service.run_sync(query, maxrec=TARGET_BLEND_GAIA_QUERY_MAX_ROWS)
+        return gaia_target_blend_objects_from_table(result.to_table())
+
+
+def query_gaia_target_blend_idia(
+    ra_deg: float, dec_deg: float, radius_arcsec: float,
+) -> list[CatalogObject]:
+    ensure_importable_module("astroquery")
+    from astroquery.vizier import Vizier
+
+    vizier = Vizier(
+        vizier_server=TARGET_BLEND_VIZIER_SERVER,
+        columns=["+_r", *TARGET_BLEND_VIZIER_COLUMNS.values()],
+        column_filters={"Gmag": "0..21"},
+        row_limit=TARGET_BLEND_GAIA_QUERY_MAX_ROWS,
+        timeout=TARGET_BLEND_GAIA_TIMEOUT_SECONDS,
+    )
+    tables = vizier.query_region(
+        SkyCoord(ra_deg, dec_deg, unit="deg", frame="icrs"),
+        radius=radius_arcsec * u.arcsec,
+        catalog=TARGET_BLEND_VIZIER_CATALOG,
+        cache=False,
+    )
+    if not tables:
+        return []
+    return gaia_target_blend_objects_from_table(tables[0], TARGET_BLEND_VIZIER_COLUMNS)
+
+
+def query_gaia_dr3_target_neighbors(
+    ra_deg: float,
+    dec_deg: float,
+    radius_arcsec: float,
+    target_mag: float | None,
+    progress: Callable[[str], None] | None = None,
+) -> list[CatalogObject]:
+    """Query Gaia DR3 neighbors across the full magnitude range for blend detection."""
+
+    radius_arcsec = max(radius_arcsec, 1.0)
+    providers = (
+        ("ARI Heidelberg TAP sync", query_gaia_target_blend_ari),
+        ("VizieR IDIA (South Africa)", query_gaia_target_blend_idia),
+    )
+    failures: list[str] = []
+    for attempt, (provider, query) in enumerate(providers, start=1):
+        label = f"Gaia DR3 target-blend {provider} request {attempt}/{len(providers)}"
         if progress is not None:
             progress(
-                "Gaia DR3 target-blend ARI TAP sync request "
-                f"{attempt}/{TARGET_BLEND_ARI_QUERY_RETRIES} "
-                f"(radius={radius_arcsec:.1f} arcsec)."
+                f"{label} (radius={radius_arcsec:.1f} arcsec, "
+                f"network timeout={TARGET_BLEND_GAIA_TIMEOUT_SECONDS}s)."
             )
+        started = time.monotonic()
         try:
-            service = pyvo.dal.TAPService(GAIA_ARI_TAP_URL)
-            result = service.run_sync(query, maxrec=TARGET_BLEND_GAIA_QUERY_MAX_ROWS)
-            return gaia_target_blend_objects_from_ari_table(result.to_table())
+            objects = query(ra_deg, dec_deg, radius_arcsec)
         except Exception as exc:
-            last_exc = exc
+            failures.append(f"{provider}: {exc}")
             if progress is not None:
                 progress(
-                    "WARNING: Gaia DR3 target-blend request "
-                    f"{attempt}/{TARGET_BLEND_ARI_QUERY_RETRIES} failed: {exc}"
+                    f"WARNING: {label} failed after {time.monotonic() - started:.1f}s: {exc}"
                 )
-            if attempt < TARGET_BLEND_ARI_QUERY_RETRIES:
-                time.sleep(TARGET_BLEND_ARI_QUERY_RETRY_DELAY_SECONDS)
-    raise RuntimeError(
-        "Gaia DR3 target-blend query failed after "
-        f"{TARGET_BLEND_ARI_QUERY_RETRIES} attempt(s): {last_exc}"
-    ) from last_exc
+        else:
+            if progress is not None:
+                progress(
+                    f"{label} completed in {time.monotonic() - started:.1f}s "
+                    f"with {len(objects)} source(s)."
+                )
+            return objects
+    raise RuntimeError("Gaia DR3 target-blend query failed: " + "; ".join(failures))
 
 
 def gaia_field_query_radius_deg(frame: ReferenceFrame) -> float:
@@ -8649,7 +8722,7 @@ def target_blend_policy_assessment(
     blend_assessment: GaiaBlendShadowAssessment,
     pixel_scale_arcsec: float,
     target_catalog_mag: float | None = None,
-    warning_limit_mag: float | None = None,
+    warning_limit_mag: float | None = TARGET_BLEND_WARNING_LIMIT_MAG,
     invalid_limit_mag: float = TARGET_BLEND_ERROR_LIMIT_MAG,
 ) -> TargetBlendAssessment:
     """Convert the summed Gaia model into the selected quality policy."""
@@ -8760,7 +8833,7 @@ def target_blend_policy_assessment(
                 (
                     "Target blend assessment: INVALID after measurement; summed "
                     "Gaia-neighbor impact="
-                    f"{format_practical_blend_magnitude(impact)} reaches the unchanged "
+                    f"{format_practical_blend_magnitude(impact)} reaches the "
                     f"error limit {invalid_limit_mag:.2f} mag "
                     "(summed aperture flux="
                     f"{format_practical_blend_flux_ratio(summed_flux_ratio)})."
@@ -8850,7 +8923,7 @@ def assess_target_catalog_blend(
     frame: ReferenceFrame,
     aperture_settings: ApertureSettings,
     progress: Callable[[str], None] | None = None,
-    warning_limit_mag: float | None = None,
+    warning_limit_mag: float | None = TARGET_BLEND_WARNING_LIMIT_MAG,
     invalid_limit_mag: float = TARGET_BLEND_ERROR_LIMIT_MAG,
 ) -> TargetBlendAssessment:
     """Assess the summed Gaia-neighbor impact without skipping measurement."""
@@ -9472,6 +9545,68 @@ def fit_single_field_zero_point(
         "OK" if success else "TOO_FEW_REFERENCES_AFTER_CLIP",
         tuple(reference.measurement.object_id for reference, _zero_point in current),
     )
+
+
+def single_field_zp_local_diagnostics(
+    target: ApertureMeasurement,
+    references: list[SingleFieldZpReference],
+    fit: SingleFieldZpFit,
+) -> tuple[list[str], dict[str, str]]:
+    """Return log details and result metadata for the local reference checks."""
+    if not (math.isfinite(target.x) and math.isfinite(target.y)):
+        return ["Single field-ZP local diagnostic unavailable: no finite target position."], {}
+
+    positioned = [
+        (math.hypot(reference.measurement.x - target.x, reference.measurement.y - target.y), reference)
+        for reference in references
+        if math.isfinite(reference.measurement.x) and math.isfinite(reference.measurement.y)
+    ]
+    used_ids = set(fit.used_object_ids)
+    lines: list[str] = []
+    metadata: dict[str, str] = {}
+    for radius in SINGLE_FIELD_ZP_LOCAL_RADII_PX:
+        nearby = [reference for distance, reference in positioned if distance <= radius]
+        check_zero_points = [
+            zero_point
+            for reference in nearby
+            if reference.used_for_fit
+            and (zero_point := reference.zero_point()) is not None
+            and math.isfinite(zero_point)
+        ]
+        used_count = sum(reference.measurement.object_id in used_ids for reference in nearby)
+        summary = (
+            f"Single field-ZP local diagnostic within {radius}px: "
+            f"measured={len(nearby)}, candidates={len(check_zero_points)}, retained={used_count}"
+        )
+        if not check_zero_points:
+            lines.append(f"{summary}; no local check candidates.")
+            continue
+
+        outside = [reference for distance, reference in positioned if distance > radius]
+        outside_fit = fit_single_field_zero_point(outside)
+        if not outside_fit.success or outside_fit.zero_point is None:
+            lines.append(f"{summary}; no usable fit outside this radius.")
+            continue
+
+        residuals = [outside_fit.zero_point - zero_point for zero_point in check_zero_points]
+        median_residual = finite_median(residuals)
+        metadata[f"LOCAL_ZP_RESIDUAL_{radius}_PX"] = f"{median_residual:+.3f}"
+        lines.append(
+            f"{summary}; median held-out check residual={median_residual:+.3f} mag, "
+            f"median absolute residual={finite_median([abs(value) for value in residuals]):.3f} mag."
+        )
+    return lines, metadata
+
+
+def single_result_local_zp_text(metadata: dict[str, str]) -> str:
+    residuals = [
+        first_result_row_float(metadata, f"LOCAL_ZP_RESIDUAL_{radius}_PX")
+        for radius in SINGLE_FIELD_ZP_LOCAL_RADII_PX
+    ]
+    if not any(math.isfinite(value) for value in residuals):
+        return ""
+    values = " / ".join(format_optional_float(value, signed=True) for value in residuals)
+    return f" · Local ZP: {values} mag"
 
 
 def color_range_penalty(
@@ -13694,10 +13829,18 @@ def comparison_star_selection_failure_message(
     )
 
 
-def target_contamination_failure_message() -> str:
+def target_contamination_failure_message(
+    assessment: TargetBlendAssessment | None = None,
+) -> str:
     """Return the compact user-facing reason for a rejected target measurement."""
 
-    return "Rejected: Target contamination"
+    message = "Rejected: Target contamination"
+    if assessment is not None:
+        message += (
+            " (estimated Gaia impact: "
+            f"{format_practical_blend_magnitude(assessment.magnitude_impact_mag)})"
+        )
+    return message
 
 
 def all_target_measurements_rejected_by_annulus_contamination(
@@ -14149,6 +14292,24 @@ def connect_siril_interface(
             time.sleep(SIRIL_CONNECT_RETRY_DELAY_SECONDS)
 
 
+class FieldCatalogQueryWorker(QThread):
+    """Keep synchronous catalog requests off the GUI thread."""
+
+    log = pyqtSignal(str)
+
+    def __init__(self, query: Callable[[Callable[[str], None]], list[CatalogObject]]) -> None:
+        super().__init__()
+        self.query = query
+        self.objects: list[CatalogObject] = []
+        self.error: Exception | None = None
+
+    def run(self) -> None:
+        try:
+            self.objects = self.query(self.log.emit)
+        except Exception as exc:
+            self.error = exc
+
+
 class PlateSolveWorker(QThread):
     """Run Siril sequence plate solving without blocking the GUI."""
 
@@ -14230,7 +14391,7 @@ class PlateSolveWorker(QThread):
         )
 
     def write_external_header_solve_script(self, stats: PlateSolveStats) -> Path:
-        """Write the standalone Siril script used on macOS and Unix."""
+        """Write the Siril script for the standalone backend."""
 
         script_path = self.work_dir / "seestar_lightcurve_header_platesolve.ssf"
         lines = ["requires 1.0.0", f'cd "{siril_path(self.work_dir)}"']
@@ -14314,9 +14475,14 @@ class PlateSolveWorker(QThread):
         )
 
     def run_header_solve(self, stats: PlateSolveStats) -> None:
-        """Select a backend that does not regress the macOS Siril connection."""
+        """Reuse the running Siril on macOS and Windows by default."""
 
-        if os.name != "nt":
+        # A second bundled Siril can trigger a macOS launch constraint
+        # violation when its startup code tries to start the bundled Python.
+        use_standalone = os.name != "nt" and (
+            sys.platform != "darwin" or os.getenv("SEEPHOT_SIRIL_BINARY", "").strip()
+        )
+        if use_standalone:
             siril_binary = external_siril_binary_path()
             if siril_binary is not None:
                 self.run_external_header_solve(stats, siril_binary)
@@ -14957,6 +15123,14 @@ class LightCurveWindow(QWidget):
             label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             label.setWordWrap(True)
             single_result_layout.addWidget(label)
+        local_radii = " and ".join(str(radius) for radius in SINGLE_FIELD_ZP_LOCAL_RADII_PX)
+        self.single_result_target_label.setToolTip(
+            f"Local ZP shows median residuals for reference stars within {local_radii} pixels "
+            "of the target, in that order. Each check uses a zero point fitted "
+            "outside that radius. Positive values mean the local stars appear fainter "
+            "than their catalog magnitudes. n/a means a check could not be calculated. "
+            "This diagnostic leaves the target magnitude and quality status unchanged."
+        )
         self.set_single_result_quality_banner("", "")
         single_result_group.setVisible(False)
         lightcurve_layout.addWidget(single_result_group)
@@ -16637,13 +16811,13 @@ class LightCurveWindow(QWidget):
             quality_status = QUALITY_STATUS_INVALID
         self.set_single_result_quality_banner(quality_status, quality_flag)
         target_prefix = "Target: " if row_valid else "Diagnostic value only: "
-        hjd = self.single_result_hjd_text(
-            first_result_row_float(row, "jd"), read_result_metadata_header(result_csv)
-        )
+        metadata = read_result_metadata_header(result_csv)
+        hjd = self.single_result_hjd_text(first_result_row_float(row, "jd"), metadata)
         self.single_result_target_label.setText(
             f"{target_prefix}{mag} +/- {err} mag, HJD={hjd}\n"
             f"SNR={target_snr}, refs={references}, "
             f"ZP scatter={zp_scatter} mag, filter={aavso_filter} ({image_source})"
+            f"{single_result_local_zp_text(metadata)}"
         )
 
         check_id = aavso_safe_id(
@@ -16696,6 +16870,7 @@ class LightCurveWindow(QWidget):
             f"SNR={target.snr:.1f}, {reference_label}={valid_comp_count}, "
             f"ZP scatter={zero_point_scatter:.4f} mag, "
             f"B-V={format_optional_float(target_bv)}, g-r={format_optional_float(target_gr)}"
+            f"{single_result_local_zp_text(metadata)}"
         )
         self.single_result_check_label.setText(
             "Check: "
@@ -19985,12 +20160,12 @@ class LightCurveWindow(QWidget):
             f"radius={radius_arcmin:.1f} arcmin, "
             f"max rows={APASS_DR10_MAX_QUERY_ROWS}."
         )
-        objects = query_comparison_catalog_region(
+        objects = self.run_field_catalog_query(
+            query_comparison_catalog_region,
             self.reference_frame,
             None,
             99.0,
             self.append_log,
-            None,
         )
         if cache_path is not None:
             try:
@@ -20003,6 +20178,31 @@ class LightCurveWindow(QWidget):
             except Exception as exc:
                 self.append_log(f"WARNING: Could not write Field-ZP catalog cache: {exc}")
         return objects
+
+    def run_field_catalog_query(
+        self,
+        query: Callable[
+            [ReferenceFrame, float | None, float, Callable[[str], None] | None],
+            list[CatalogObject],
+        ],
+        frame: ReferenceFrame,
+        target_mag: float | None,
+        dvmag: float,
+        progress: Callable[[str], None] | None,
+    ) -> list[CatalogObject]:
+        worker = FieldCatalogQueryWorker(
+            lambda report: query(frame, target_mag, dvmag, report)
+        )
+        loop = QEventLoop()
+        if progress is not None:
+            worker.log.connect(progress)
+        worker.finished.connect(loop.quit)
+        worker.start()
+        loop.exec()
+        worker.wait()
+        if worker.error is not None:
+            raise worker.error
+        return worker.objects
 
     def run_single_measurement(self) -> None:
         """Measure one target in the selected single FITS work frame."""
@@ -20251,7 +20451,15 @@ class LightCurveWindow(QWidget):
             "OBSERVER_LONGITUDE": optional_settings["OBSERVER_LONGITUDE"],
             **instrument_metadata,
         }
-        field_zp_objects = self.cached_single_field_zp_catalog_objects()
+        try:
+            field_zp_objects = self.cached_single_field_zp_catalog_objects()
+        except Exception as exc:
+            message = f"Field-ZP catalog query failed: {exc}"
+            self.set_result_status("failed")
+            self.lightcurve_status_label.setText(message)
+            self.append_log(f"ERROR: {message}")
+            self.show_single_measurement_warning(message)
+            return
         field_zp_catalog_sources = catalog_source_summary(
             obj.catalog_source for obj in field_zp_objects
         )
@@ -20264,6 +20472,9 @@ class LightCurveWindow(QWidget):
             self.reference_frame,
             aperture_settings,
             self.append_log,
+            lambda frame, target_mag, dvmag, progress: self.run_field_catalog_query(
+                query_ucac4_region, frame, target_mag, dvmag, progress
+            ),
         )
         if is_added_target(self.selected_target.catalog_object):
             field_zp_candidates = exclude_target_from_field_references(
@@ -20348,6 +20559,12 @@ class LightCurveWindow(QWidget):
                 "Single Measurement failed.\n\nNot enough usable reference stars."
             )
             return
+
+        local_zp_lines, local_zp_metadata = single_field_zp_local_diagnostics(
+            target_measurement, field_zp_references, field_zp_fit
+        )
+        for line in local_zp_lines:
+            self.append_log(line)
 
         calibrated_mag = float(target_measurement.inst_mag) + float(field_zp_fit.zero_point)
         field_zp_error = (
@@ -20460,6 +20677,7 @@ class LightCurveWindow(QWidget):
             "BRIGHT_LINEARITY_MARGIN_MAG": format_csv_float(linearity_assessment.margin_mag),
         }
         field_zp_references_csv = self.lightcurve_results_module.single_references_csv_for_result_csv(result_csv)
+        single_result_metadata = field_zp_metadata | local_zp_metadata
         # Finish all three CSVs before replacing any previous measurement files.
         with tempfile.TemporaryDirectory(prefix=".single-", dir=output_dir) as staging_name:
             staging_dir = Path(staging_name)
@@ -20469,7 +20687,7 @@ class LightCurveWindow(QWidget):
             write_instrumental_photometry(staged_instrumental, measurements, field_zp_metadata)
             write_single_field_zp_measurement_csv(
                 staged_result,
-                field_zp_metadata,
+                single_result_metadata,
                 target_measurement,
                 check_measurement,
                 field_zp_fit,
@@ -20515,7 +20733,7 @@ class LightCurveWindow(QWidget):
                 check_delta_mag,
                 zero_point_scatter,
                 field_zp_fit.used_count,
-                field_zp_metadata,
+                single_result_metadata,
                 "refs",
             )
             self.lightcurve_status_label.setText(
@@ -20536,7 +20754,11 @@ class LightCurveWindow(QWidget):
             return
         if not target_measurement.valid:
             message = (
-                target_contamination_failure_message()
+                target_contamination_failure_message(
+                    None
+                    if self.batch_tab is not None and getattr(self.batch_tab, "running", False)
+                    else blend_assessment
+                )
                 if blend_assessment.status == QUALITY_STATUS_INVALID
                 else "Rejected: Invalid target measurement"
             )
@@ -20550,7 +20772,7 @@ class LightCurveWindow(QWidget):
                 check_delta_mag,
                 zero_point_scatter,
                 field_zp_fit.used_count,
-                field_zp_metadata,
+                single_result_metadata,
                 "refs",
             )
             self.lightcurve_status_label.setText(
@@ -20610,7 +20832,7 @@ class LightCurveWindow(QWidget):
             check_delta_mag,
             zero_point_scatter,
             reference_count,
-            field_zp_metadata,
+            single_result_metadata,
             "refs",
         )
         self.lightcurve_status_label.setText(
@@ -22857,13 +23079,12 @@ class LightCurveWindow(QWidget):
                 "For a grouping recommendation, use <b>Tools</b> &gt; <b>Stack Profiling</b>.</li></ul>"
                 "<h3>Process multiple directories</h3>"
                 "<ul><li><b>Batch Mode</b> prepares several CFA folders with shared settings.</li>"
-                "<li>Use <b>Add Folder</b> for individual folders or <b>Add by Pattern</b> "
-                "for several direct subfolders of a base folder. Enter a folder name pattern "
-                "such as <b>M31*</b> or <b>*</b> for all, then click <b>Find Folders</b>. "
-                "Matching ignores letter case; <b>*</b> matches any number of characters "
-                "and <b>?</b> matches one. Check the desired matches and click "
-                "<b>Add Selected</b>; folders already listed are skipped. "
-                "Review channels and stack groups before clicking <b>Start All</b>.</li>"
+                "<li>Click <b>Add Folders</b>. On macOS and Windows, select one or more "
+                "folders in the system dialog. On Linux, choose a base folder, optionally "
+                "enter a name pattern (such as <b>M31*</b>), and click <b>Find Folders</b>. "
+                "Check the direct subfolders to include and click <b>Add Selected</b>. "
+                "Folders already listed are skipped. Review channels and stack groups "
+                "before clicking <b>Start All</b>.</li>"
                 "<li>Follow the batch progress in the status display and log. "
                 "Each run has a separate batch log; its full path appears in the log "
                 "and completion message. The last successful stack folder is selected "
@@ -22949,15 +23170,21 @@ class LightCurveWindow(QWidget):
                 "<li>SeePhot automatically determines a <b>Field Zero Point</b> from "
                 "suitable catalog reference stars in the field, with an independent "
                 "check star outside the calibration fit.</li>"
+                "<li>If the calibration catalog cannot be loaded, Single Measurement "
+                "stops and reports the catalog error.</li>"
                 "<li>If background cleaning is offered, choose <b>Use Cleaned Background</b> "
                 "or <b>Discard Measurement</b>.</li>"
                 "<li>Read the result status and target/check values. The target summary "
                 "includes the measurement time as <b>HJD (UTC)</b>; <b>n/a</b> means "
                 "it could not be calculated (see the log).</li>"
-                "<li>Results are kept separately for each star, source FITS and filter "
-                "(TG, CV or V). Measuring the same combination again asks before replacing "
-                "its result and diagnostics. Cancel keeps the existing files. Successful "
-                "replacement removes its local AAVSO/BAV exports; export them again.</li></ul>"
+                "<li>When available, <b>Local ZP</b> in <b>Result</b> shows how nearby reference "
+                "stars agree with the calibration from farther away. Hover over the "
+                "target summary to interpret the values. Use this diagnostic to "
+                "decide whether the field needs a closer look.</li>"
+                "<li>SeePhot asks before overwriting an existing Single Measurement for the "
+                "same target, FITS file, and filter. <b>Cancel</b> keeps the existing result "
+                "and diagnostics. A successful overwrite also removes the previous local "
+                "AAVSO and BAV exports. Export again if needed.</li></ul>"
                 "<h3>Multiple targets</h3>"
                 "<ul><li>Click <b>Select targets</b> to open the batch selection. It "
                 "automatically lists the VSX stars currently visible in <b>Variables</b>, "
@@ -22980,6 +23207,11 @@ class LightCurveWindow(QWidget):
                 "contamination or unsuitable calibration stars.</li>"
                 "<li>Read the <b>status and log</b> for the outcome and reasons; "
                 "measurement details are recorded in the CSV files.</li>"
+                "<li>If the Gaia target-neighbor check is unavailable, measurement "
+                "continues with a warning and the log gives the reason.</li>"
+                "<li>For an individually started Single Measurement rejected for target "
+                "contamination, the status and rejection dialog show the estimated Gaia "
+                "impact in magnitudes. Batches report the failure without a dialog.</li>"
                 "<li>An <b>Informational Single Measurement</b> or a rejected result "
                 "may show a diagnostic magnitude but cannot be exported to AAVSO or BAV.</li>"
                 "<li>Targets added with <b>Add Target</b> can be measured locally "
